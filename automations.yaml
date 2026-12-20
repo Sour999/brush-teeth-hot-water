@@ -19,7 +19,7 @@
 # --- Main automation: brushing → hot water ---
 - id: toothbrush_hot_water
   alias: "Toothbrush Start - Hot Water Circulation"
-  description: "Toothbrush detected → start hot water circulation (auto-stops on target temp rise or timeout). Works all day."
+  description: "Toothbrush ON for 5s → start hot water circulation (auto-stops on target temp rise or timeout). Works all day."
   mode: single
   max_exceeded: silent
   triggers:
@@ -27,6 +27,9 @@
       entity_id: binary_sensor.toothbrush_running
       from: "off"
       to: "on"
+      # Most electric toothbrushes broadcast on power-on, not only while brushing.
+      # Require 5s continuous ON to avoid false triggers from briefly picking it up.
+      for: "00:00:05"
   conditions:
     # Don't restart if the pump is already running (watchdog/smart script owns it)
     - condition: state
