@@ -5,7 +5,8 @@
 #   - WiFi + Home Assistant API (native ESPHome API)
 #   - BLE proxy for Home Assistant (HA's Bluetooth integration uses it)
 #   - Toothbrush detection via ble_presence (fixed BLE MAC)
-#   - Status LED: blue blinking while connecting / off when connected / solid red on error
+#   - Status LED: blue blinking while connecting / off when ready / solid red on error
+#   - Status LED state is reported to HA as two text sensors (no eyeballing needed)
 #
 # ⚠️ Replace ALL placeholders before flashing:
 #   YOUR_WIFI_SSID / YOUR_WIFI_PASSWORD
@@ -16,11 +17,23 @@
 esphome:
   name: ble-proxy
   friendly_name: BLE Toothbrush Gateway
-  # On boot → blue blinking (waiting for connection)
+  # On boot: enter the real state instead of blindly blinking
   on_boot:
     priority: -100  # run last, after all components are initialized
     then:
-      - script.execute: led_connecting
+      - if:
+          condition:
+            api.connected:
+          then:
+            - script.execute:
+                id: set_led_state
+                new_state: 2
+                why: "boot_api_already"
+          else:
+            - script.execute:
+                id: set_led_state
+                new_state: 1
+                why: "boot_waiting_api"
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -70,11 +83,27 @@ sensor:
 web_server:
   port: 80
 
-# ---------------- Status LED ----------------
-# On-board WS2812 RGB LED (GPIO8). Behavior:
-#   connecting      → blue blinking
-#   connected       → off (stays dark, never bothers anyone)
-#   API/WiFi error  → solid red
+# ---------------- Status LED (state-driven) ----------------
+# Design: every event only updates ONE state variable; a single render path
+# decides the color. No more conflicting writers, no more red+blue at once.
+#
+#   0 booting    → off
+#   1 connecting → blue blinking (WiFi/API not ready)
+#   2 ready      → off (normal, stays dark)
+#   3 error      → solid red (only a real fault, stays rare)
+#
+# Two text sensors report the state to HA — query them instead of staring
+# at the LED. Publish happens on change only (no per-second log spam).
+globals:
+  - id: led_state
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: led_reason
+    type: std::string
+    restore_value: false
+    initial_value: '"boot"'
+
 light:
   - platform: esp32_rmt_led_strip
     id: status_rgb
@@ -82,60 +111,118 @@ light:
     pin: GPIO8
     num_leds: 1
     chipset: WS2812
-    rgb_order: GRB
+    channel_colors: GRB  # `rgb_order` is deprecated, removed in 2027.3
     max_refresh_rate: 500us
     internal: true          # not exposed to HA, firmware-internal only
     restore_mode: always_off
 
+text_sensor:
+  - platform: template
+    name: "Status LED"
+    id: led_status
+    icon: mdi:led-outline
+    entity_category: diagnostic
+  - platform: template
+    name: "Status Reason"
+    id: led_reason_sensor
+    icon: mdi:information-outline
+    entity_category: diagnostic
+
 script:
-  # Connecting: blue blinking (toggle every 500ms)
-  - id: led_connecting
+  # The one and only entry point: change state + render immediately
+  - id: set_led_state
     mode: restart
+    parameters:
+      new_state: int
+      why: std::string
     then:
-      - while:
+      - lambda: |-
+          id(led_state) = new_state;
+          id(led_reason) = why;
+          static int last_published = -1;
+          if (last_published != new_state) {
+            last_published = new_state;
+            const char *label = "booting";
+            if (new_state == 1) label = "connecting";
+            else if (new_state == 2) label = "ready";
+            else if (new_state == 3) label = "error";
+            id(led_status).publish_state(label);
+          }
+          id(led_reason_sensor).publish_state(why);
+      - if:
           condition:
-            lambda: 'return true;'
+            lambda: "return new_state == 3;"
           then:
             - light.turn_on:
                 id: status_rgb
-                blue: 100%
-                red: 0%
+                red: 100%
+                blue: 0%
                 green: 0%
                 brightness: 30%
-            - delay: 500ms
-            - light.turn_off: status_rgb
-            - delay: 500ms
+          else:
+            - if:
+                condition:
+                  lambda: "return new_state == 1;"
+                then:
+                  - light.turn_on:
+                      id: status_rgb
+                      blue: 100%
+                      red: 0%
+                      green: 0%
+                      brightness: 30%
+                else:
+                  # IMPORTANT: use turn_off, NOT brightness: 0%.
+                  # `brightness: 0%` sends no new frame to the WS2812, so the
+                  # LED freezes on its previous color (e.g. stays red forever).
+                  # turn_off actually transmits an all-black frame.
+                  - light.turn_off: status_rgb
 
-  # Error: solid red
-  - id: led_error
-    mode: restart
+# Blue blink is rendered by the state machine only: the interval never
+# touches the LED unless state == connecting. No `while true` loop needed.
+interval:
+  - interval: 500ms
     then:
-      - light.turn_on:
-          id: status_rgb
-          red: 100%
-          blue: 0%
-          green: 0%
-          brightness: 30%
+      - if:
+          condition:
+            lambda: "return id(led_state) == 1;"
+          then:
+            - if:
+                condition:
+                  light.is_on: status_rgb
+                then:
+                  - light.turn_off: status_rgb
+                else:
+                  - light.turn_on:
+                      id: status_rgb
+                      blue: 100%
+                      red: 0%
+                      green: 0%
+                      brightness: 30%
 
-  # Back to normal: off
-  - id: led_off
-    mode: restart
-    then:
-      - light.turn_off: status_rgb
-
-# API connection state → drives the LED
+# API connection state → drives the state machine
 api:
   encryption:
     key: "YOUR_API_ENCRYPTION_KEY"
   on_client_connected:
-    # HA API connected → LED off (stops the blue blinking)
-    - script.execute: led_off
+    - script.execute:
+        id: set_led_state
+        new_state: 2
+        why: "api_connected"
   on_client_disconnected:
-    # API lost → red (error)
-    - script.execute: led_error
+    # One client dropping ≠ device failure (HA restart, OTA, log viewing).
+    # Only when NO client is left do we go back to connecting (it self-heals).
+    - if:
+        condition:
+          not:
+            api.connected:
+        then:
+          - script.execute:
+              id: set_led_state
+              new_state: 1
+              why: "api_lost_reconnecting"
   reboot_timeout: 15min
 
-# WiFi state → drives the LED
+# WiFi state → drives the state machine
 wifi:
   power_save_mode: none
   # Tip: pin the 2.4G BSSID if your router broadcasts the same SSID on 5G,
@@ -149,8 +236,19 @@ wifi:
     ssid: "BLE-Proxy-Fallback"
     password: "12345678"
   on_connect:
-    # WiFi up but API not yet → keep blue blinking
-    - script.execute: led_connecting
+    # WiFi up but API not yet → connecting; if API is already up, leave it be
+    - if:
+        condition:
+          not:
+            api.connected:
+        then:
+          - script.execute:
+              id: set_led_state
+              new_state: 1
+              why: "wifi_ok_waiting_api"
   on_disconnect:
-    # WiFi lost → red
-    - script.execute: led_error
+    # WiFi really dropped → the only case that turns the LED red
+    - script.execute:
+        id: set_led_state
+        new_state: 3
+        why: "wifi_disconnected"

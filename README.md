@@ -40,16 +40,25 @@ Home Assistant 自动化触发 → script.hwc_smart_start
 
 ### 指示灯 / Status LED
 
-板载 WS2812 RGB LED（GPIO8），由固件接管：
+板载 WS2812 RGB LED（GPIO8），由固件接管。采用**状态驱动**设计：所有事件只更新一个状态变量，颜色由唯一出口决定，不会出现多种颜色打架。
 
-| 灯效 / Effect | 含义 / Meaning |
-|---|---|
-| 🔵 蓝灯闪烁 / Blue blinking | 连接中（WiFi 或 HA API 未就绪）/ Connecting |
-| ⚫ 熄灭 / Off | 已连接，一切正常 / Connected, all good |
-| 🔴 红灯常亮 / Solid red | 错误（WiFi 掉线 / API 断连）/ Error (WiFi or API lost) |
+On-board WS2812 RGB LED (GPIO8), firmware-controlled. **State-driven** design: every event only updates one state variable, and a single render path decides the color — conflicting lights are impossible.
 
-平时不亮灯，只在出错时亮红灯，不扰人。
-The LED stays off during normal operation, so it never bothers you — it only lights up red when something goes wrong.
+| 状态 / State | 灯效 / Effect | 含义 / Meaning |
+|---|---|---|
+| `booting` | ⚫ 熄灭 / Off | 开机瞬间 / Booting |
+| `connecting` | 🔵 蓝灯闪烁 / Blue blinking | WiFi 通但 HA API 未连 / WiFi up, API not ready |
+| `ready` | ⚫ 熄灭 / Off | 一切正常 / Connected, all good |
+| `error` | 🔴 红灯常亮 / Solid red | 仅 WiFi 真掉线 / Only a real WiFi drop |
+
+平时不亮灯，只在真正故障时亮红灯，不扰人。API 客户端断开（HA 重启、OTA、临时看日志）**不会**误判为错误，会回到蓝闪等自愈重连。
+The LED stays off during normal operation — it only lights up red for a real fault. An API client dropping (HA restart, OTA, log viewing) does **not** count as an error; it returns to blue blinking and self-heals.
+
+**灯态可查询**：HA 里有两个诊断实体 `Status LED`（booting/connecting/ready/error）和 `Status Reason`（具体原因，如 `api_connected`、`wifi_disconnected`）。不用盯着板子看颜色，直接查实体即可。
+**Queryable state**: two diagnostic entities in HA — `Status LED` (booting/connecting/ready/error) and `Status Reason` (the exact cause, e.g. `api_connected`, `wifi_disconnected`). No eyeballing required.
+
+> 注意：ESP32-C3-DevKitM-1 上还有一个 **5V 电源指示灯**，硬件直连 USB 5V，通电即亮，**软件无法关闭**（不经过 GPIO）。这是正常的电源指示，与上面的 WS2812 状态灯是两回事。
+> Note: the ESP32-C3-DevKitM-1 also has a **5V power-on LED** wired directly to USB 5V. It lights up whenever power is applied and **cannot be controlled by software** (not connected to any GPIO). This is normal and separate from the WS2812 status LED above.
 
 ---
 

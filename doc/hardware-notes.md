@@ -58,6 +58,27 @@
 
 - esp-idf 框架下 WS2812 只能用 `esp32_rmt_led_strip` 平台（`neopixelbus` 不支持 esp-idf）
 - `esphome:` / `wifi:` / `api:` 三个根键**不能重复声明**——带钩子的完整配置放一处，原来的简写段要删掉，否则 YAML 重复键报错
+- `rgb_order` 已弃用（2027.3 移除）→ 改用 `channel_colors: GRB`
+
+### 8. 熄灭 WS2812：必须用 turn_off，不能用 brightness: 0%
+
+- **症状**：状态机报 `ready`（应该熄灭），灯却一直亮红
+- **根因**：`light.turn_on: brightness: 0%` 只是把内部状态标为"不亮"，**不会发送新的数据帧**。WS2812 是锁存器件，收不到新帧就保持上一帧颜色——于是永远冻在最后一次写入的红色上
+- **正解**：`light.turn_off` 会真正发一帧全黑数据
+- 诊断技巧：临时把 light 的 `internal` 改成 `false`，用 aioesphomeapi 的 `light_command` 主动设纯绿/纯红，肉眼确认 WS2812 是否受控，从而区分"代码 bug"和"板载电源灯"
+
+### 9. 状态灯设计：事件驱动 vs 状态驱动
+
+- **踩过的坑**：三个事件（WiFi 断开 / API 断开 / 开机）各自直接写灯 → 蓝闪用 `while true` 死循环且没人停它，红灯又因"任何 API 客户端断开"误触发 → 红蓝齐亮
+- **正解**：只维护一个 `led_state` 变量（0 booting / 1 connecting / 2 ready / 3 error），所有事件只改这个变量；颜色由唯一入口 `set_led_state` 渲染；蓝闪交给 `interval: 500ms` 按状态渲染，不用死循环
+- **错误分级**：只有 `wifi.on_disconnect` 才是真错误；API 客户端断开（HA 重启、OTA、看日志）只是 `connecting`，会自愈重连
+- **可观测性**：把灯态用两个 `text_sensor` 报给 HA（`Status LED` / `Status Reason`），用状态变化触发 publish，不用 `update_interval`（否则每秒刷 2 条日志）
+
+### 10. 板载两颗灯，别搞混 / Two LEDs on the board
+
+- **5V 电源指示灯**：硬件直连 USB 5V，通电就亮，**软件无法关闭**（不经过 GPIO）——这是正常的
+- **RGB LED (WS2812)**：GPIO8 驱动，完全软件可控——这才是状态灯
+- 官方硬件文档：https://docs.espressif.com/projects/esp-dev-kits/zh_CN/latest/esp32c3/esp32-c3-devkitm-1/user_guide.html
 
 ## 刷机命令 / Flashing
 
