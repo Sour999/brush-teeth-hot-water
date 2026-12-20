@@ -1,0 +1,65 @@
+# Home Assistant automations: toothbrush → hot water circulation pump
+#
+# ⚠️ Replace these entity IDs with your own before use:
+#   binary_sensor.toothbrush_running   — the BLE presence sensor from ble-proxy.yaml
+#   switch.hot_water_pump              — your pump's switch entity
+#   sensor.pump_working_status         — (optional, watchdog only) pump's real "running" status sensor
+#
+# Automations included:
+#   1. toothbrush_hot_water  — brushing starts → smart hot water circulation
+#   2. watchdog_on_run       — whenever the pump starts (from ANY source), attach a watchdog
+#   3. watchdog_on_boot      — re-attach watchdog after HA restart if pump is running
+#
+# The sample action calls `script.hwc_smart_start`. That script (not included) does:
+#   read current water temp → start pump → poll every 5s →
+#   stop when temperature rise reaches target OR timeout → watchdog guards it.
+# If you don't need temperature-based stopping, replace the action with a
+# simple `switch.turn_on` + `delay` + `switch.turn_off` sequence.
+
+# --- Main automation: brushing → hot water ---
+- id: toothbrush_hot_water
+  alias: "Toothbrush Start - Hot Water Circulation"
+  description: "Toothbrush detected → start hot water circulation (auto-stops on target temp rise or timeout). Works all day."
+  mode: single
+  max_exceeded: silent
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.toothbrush_running
+      from: "off"
+      to: "on"
+  conditions:
+    # Don't restart if the pump is already running (watchdog/smart script owns it)
+    - condition: state
+      entity_id: switch.hot_water_pump
+      state: "off"
+  actions:
+    - action: script.hwc_smart_start   # replace with your own pump-start logic if needed
+
+# --- Watchdog: pump started from anywhere (app / manual / automation) ---
+- id: hwc_watchdog_on_run
+  alias: "Circulation Pump Running - Start Watchdog"
+  description: "When the pump's real status turns 'running', start the background watchdog script (auto-stop on temp rise / timeout)"
+  mode: queued
+  max_exceeded: silent
+  triggers:
+    - trigger: state
+      entity_id: sensor.pump_working_status
+      from: "not running"
+      to: "running"
+  actions:
+    - action: shell_command.hwc_watchdog   # a nohup background script; see README
+
+# --- Watchdog self-heal after HA restart ---
+- id: hwc_watchdog_on_boot_recovery
+  alias: "HA Started - Watchdog Recovery"
+  description: "If the pump is running when HA starts, re-attach the watchdog so it's never missing"
+  mode: single
+  triggers:
+    - trigger: homeassistant
+      event: start
+  actions:
+    - delay: "00:00:30"
+    - condition: state
+      entity_id: sensor.pump_working_status
+      state: "running"
+    - action: shell_command.hwc_watchdog

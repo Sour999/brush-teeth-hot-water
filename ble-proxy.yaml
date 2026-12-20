@@ -1,0 +1,156 @@
+# ESP32-C3 BLE Toothbrush Gateway (ESPHome, pure YAML — no custom code)
+# Board tested: ESP32-C3-DevKitM-1 (QFN32, 4MB internal flash, 40MHz)
+#
+# Features:
+#   - WiFi + Home Assistant API (native ESPHome API)
+#   - BLE proxy for Home Assistant (HA's Bluetooth integration uses it)
+#   - Toothbrush detection via ble_presence (fixed BLE MAC)
+#   - Status LED: blue blinking while connecting / off when connected / solid red on error
+#
+# ⚠️ Replace ALL placeholders before flashing:
+#   YOUR_WIFI_SSID / YOUR_WIFI_PASSWORD
+#   YOUR_API_ENCRYPTION_KEY  (generate: python -c "import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
+#   YOUR_OTA_PASSWORD
+#   AA:BB:CC:DD:EE:FF  (your toothbrush's BLE MAC)
+
+esphome:
+  name: ble-proxy
+  friendly_name: BLE Toothbrush Gateway
+  # On boot → blue blinking (waiting for connection)
+  on_boot:
+    priority: -100  # run last, after all components are initialized
+    then:
+      - script.execute: led_connecting
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+captive_portal:
+
+logger:
+  level: INFO
+
+ota:
+  - platform: esphome
+    password: "YOUR_OTA_PASSWORD"
+
+# BLE scan base: required by both ble_presence and bluetooth_proxy
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms
+    window: 320ms
+    active: true
+
+bluetooth_proxy:
+  # ESP32-C3 has BLE 5.0 built in; ESPHome registers the device as a
+  # Bluetooth proxy and HA's "Bluetooth" integration will use it
+  active: true
+
+# Toothbrush detection: ble_presence on a fixed MAC.
+# Most smart toothbrushes (Oclean / usmile / Philips) broadcast with a
+# fixed MAC while running. Find yours with nRF Connect or by scanning logs.
+binary_sensor:
+  - platform: ble_presence
+    mac_address: "AA:BB:CC:DD:EE:FF"
+    # English name keeps the entity_id clean (binary_sensor.toothbrush_running);
+    # you can rename the display name in HA afterwards
+    name: "Toothbrush Running"
+    device_class: running
+    timeout: 15s  # no advertisement for 15s → not brushing anymore
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal Strength"
+    update_interval: 60s
+    entity_category: diagnostic
+
+# Optional web dashboard for debugging
+web_server:
+  port: 80
+
+# ---------------- Status LED ----------------
+# On-board WS2812 RGB LED (GPIO8). Behavior:
+#   connecting      → blue blinking
+#   connected       → off (stays dark, never bothers anyone)
+#   API/WiFi error  → solid red
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_rgb
+    name: "Status LED"
+    pin: GPIO8
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    max_refresh_rate: 500us
+    internal: true          # not exposed to HA, firmware-internal only
+    restore_mode: always_off
+
+script:
+  # Connecting: blue blinking (toggle every 500ms)
+  - id: led_connecting
+    mode: restart
+    then:
+      - while:
+          condition:
+            lambda: 'return true;'
+          then:
+            - light.turn_on:
+                id: status_rgb
+                blue: 100%
+                red: 0%
+                green: 0%
+                brightness: 30%
+            - delay: 500ms
+            - light.turn_off: status_rgb
+            - delay: 500ms
+
+  # Error: solid red
+  - id: led_error
+    mode: restart
+    then:
+      - light.turn_on:
+          id: status_rgb
+          red: 100%
+          blue: 0%
+          green: 0%
+          brightness: 30%
+
+  # Back to normal: off
+  - id: led_off
+    mode: restart
+    then:
+      - light.turn_off: status_rgb
+
+# API connection state → drives the LED
+api:
+  encryption:
+    key: "YOUR_API_ENCRYPTION_KEY"
+  on_client_connected:
+    # HA API connected → LED off (stops the blue blinking)
+    - script.execute: led_off
+  on_client_disconnected:
+    # API lost → red (error)
+    - script.execute: led_error
+  reboot_timeout: 15min
+
+# WiFi state → drives the LED
+wifi:
+  power_save_mode: none
+  # Tip: pin the 2.4G BSSID if your router broadcasts the same SSID on 5G,
+  # otherwise the ESP may associate to the 5G radio it cannot reach well.
+  networks:
+    - ssid: "YOUR_WIFI_SSID"
+      # bssid: "08:9b:4b:xx:xx:xx"   # optional: pin to a specific 2.4G AP
+      password: "YOUR_WIFI_PASSWORD"
+      priority: 1
+  ap:
+    ssid: "BLE-Proxy-Fallback"
+    password: "12345678"
+  on_connect:
+    # WiFi up but API not yet → keep blue blinking
+    - script.execute: led_connecting
+  on_disconnect:
+    # WiFi lost → red
+    - script.execute: led_error
