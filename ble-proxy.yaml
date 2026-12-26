@@ -56,10 +56,64 @@ esp32_ble_tracker:
     window: 320ms
     active: true
 
+  # ── Protocol sniffer: publish the toothbrush's raw advertisement payload ──
+  # Docks/chargers wake the brush every ~2h with a STATIC payload, real
+  # brushing may differ. Capture both to your HA history and compare bytes —
+  # if they differ, you can gate automations on the protocol itself instead
+  # of ON-duration thresholds. (usmile Q30: dock-wake payload is static:
+  # "0x5525:<device-id>0001"; measured with this exact config.)
+  on_ble_advertise:
+    - mac_address:
+        - "AA:BB:CC:DD:EE:FF"   # ← your toothbrush MAC
+      then:
+        - lambda: |-
+            using namespace esphome::ble_device_base;
+            std::string hexstr = "";
+            // throttle: publish at most ~3x/s
+            static uint32_t last_publish = 0;
+            uint32_t now = millis();
+            if (now - last_publish < 300) return;
+            last_publish = now;
+            hexstr += "RSSI:" + std::to_string(x.get_rssi()) + " ";
+            const char *h = "0123456789abcdef";
+            auto append_hex = [&](const adv_data_t &data) {
+              for (const uint8_t b : data) {
+                char buf[3];
+                buf[0] = h[b >> 4];
+                buf[1] = h[b & 0x0F];
+                buf[2] = 0;
+                hexstr += buf;
+              }
+            };
+            for (const auto &sd : x.get_manufacturer_datas()) {
+              char uuidbuf[UUID_STR_LEN];
+              sd.uuid.to_str(uuidbuf);
+              hexstr += std::string(uuidbuf) + ":";
+              append_hex(sd.data);
+              hexstr += " | ";
+            }
+            for (const auto &sd : x.get_service_datas()) {
+              char uuidbuf[UUID_STR_LEN];
+              sd.uuid.to_str(uuidbuf);
+              hexstr += std::string("SV[") + uuidbuf + "]:";
+              append_hex(sd.data);
+              hexstr += " ";
+            }
+            id(toothbrush_adv_payload).publish_state(hexstr);
+
 bluetooth_proxy:
   # ESP32-C3 has BLE 5.0 built in; ESPHome registers the device as a
-  # Bluetooth proxy and HA's "Bluetooth" integration will use it
-  active: true
+  # Bluetooth proxy and HA's "Bluetooth" integration will use it.
+  # 2026-12-26: active: true caused two real problems (measured):
+  #   1. bluetooth_proxy is a single-subscriber design — a raw advertisement
+  #      subscription (or another HA client) steals the scan stream from HA.
+  #   2. With active connections + a wifi fallback AP, ESPHome switches to a
+  #      short scan window, so sparse advertisements (e.g. a toothbrush
+  #      sending one packet every 2-5 s) get dropped in bursts. Dock-wake
+  #      broadcasts (dense/strong) still came through — brushing did not.
+  # With active: false the tracker scans at full duty cycle; ble_presence and
+  # the advertisement payload sniffer below both became rock solid.
+  active: false
 
 # Toothbrush detection: ble_presence on a fixed MAC.
 # Most smart toothbrushes (Oclean / usmile / Philips) broadcast with a
@@ -126,6 +180,12 @@ text_sensor:
     name: "Status Reason"
     id: led_reason_sensor
     icon: mdi:information-outline
+    entity_category: diagnostic
+  # Raw advertisement payload (hex) of the toothbrush — protocol sniffing
+  - platform: template
+    name: "Toothbrush Adv Payload"
+    id: toothbrush_adv_payload
+    icon: mdi:bluetooth
     entity_category: diagnostic
 
 script:
