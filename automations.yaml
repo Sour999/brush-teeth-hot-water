@@ -1,9 +1,10 @@
 # Home Assistant automations: toothbrush → hot water circulation pump
 #
 # ⚠️ Replace these entity IDs with your own before use:
-#   binary_sensor.toothbrush_running   — the BLE presence sensor from ble-proxy.yaml
-#   switch.hot_water_pump              — your pump's switch entity
-#   sensor.pump_working_status         — (optional, watchdog only) pump's real "running" status sensor
+#   binary_sensor.toothbrush_gatt_brushing — GATT state-frame sensor (primary, from ble-proxy.yaml)
+#   binary_sensor.toothbrush_running       — BLE presence sensor (fallback, from ble-proxy.yaml)
+#   switch.hot_water_pump                  — your pump's switch entity
+#   sensor.pump_working_status             — (optional, watchdog only) pump's real "running" status sensor
 #
 # Automations included:
 #   1. toothbrush_hot_water  — brushing starts → smart hot water circulation
@@ -17,23 +18,35 @@
 # simple `switch.turn_on` + `delay` + `switch.turn_off` sequence.
 
 # --- Main automation: brushing → hot water ---
+#
+# Two triggers, in priority order:
+#   PRIMARY  — GATT state frame. The gateway connects to the brush and reads
+#              the brush's own state frames; state code 01 means "brushing".
+#              Deterministic, fires within ~1 s, and a dock wake cannot fake it
+#              (the characteristic stays silent during a mere wake).
+#   FALLBACK — ble_presence duration. Used when the GATT connection cannot be
+#              established (brush held by the phone app, out of range, ...).
+#              A dock wake lasts 30-36 s, real brushing 69-309 s, so 45 s
+#              still filters wakes out.
 - id: toothbrush_hot_water
   alias: "Toothbrush Start - Hot Water Circulation"
-  description: "Toothbrush ON for 45s → start hot water circulation (auto-stops on target temp rise or timeout). Works all day."
+  description: "Brush really brushing (GATT state frame, fallback: 45s of presence) → start hot water circulation (auto-stops on target temp rise or timeout)"
   mode: single
   max_exceeded: silent
   triggers:
     - trigger: state
+      entity_id: binary_sensor.toothbrush_gatt_brushing
+      from: "off"
+      to: "on"
+      # 5 s confirmation: a real brushing session keeps sending state frames,
+      # so 5 s is always satisfied; a single stray frame would not be.
+      for: "00:00:05"
+    - trigger: state
       entity_id: binary_sensor.toothbrush_running
       from: "off"
       to: "on"
-      # Most electric toothbrushes broadcast on power-on, not only while brushing.
-      # Also: many charging docks periodically wake the brush head (measured every
-      # ~2h, lasting 30-36s), which produces a long ON window that short thresholds
-      # cannot filter. Real brushing runs 69-309s. 45s sits between the two:
-      #   dock wake  36s < 45s  -> filtered out
-      #   brushing     69s > 45s -> still triggers
-      # Adjust to taste — see hardware-notes.md for the full reasoning.
+      # Fallback only. See the comment above: 45 s separates dock wakes from
+      # real brushing sessions. Adjust to taste — see doc/ for the reasoning.
       for: "00:00:45"
   conditions:
     # Don't restart if the pump is already running (watchdog/smart script owns it)

@@ -9,24 +9,61 @@
 ## 工作原理 / How It Works
 
 ```
-电动牙刷启动 → BLE 广播 (每 0.3~0.5 秒一次)
+电动牙刷开始刷牙
       ↓
-ESP32-C3 蓝牙网关捕获广播 (ble_presence 检测牙刷 MAC)
+ESP32-C3 网关连上牙刷，订阅 usmile 私有通知特征 a6ed0302
       ↓
-binary_sensor.toothbrush_running = ON
+牙刷自己每秒推 2 条状态帧，含状态码 10 01 =「运行中」
+      ↓
+binary_sensor.toothbrush_gatt_brushing = ON
       ↓
 Home Assistant 自动化触发 → script.hwc_smart_start
       ↓
 热水循环泵启动（温升达标或超时后自动停止，看门狗守护）
 ```
 
-**English**: The ESP32-C3 BLE proxy scans for your toothbrush's BLE advertisement (fixed MAC, broadcasts every 0.3–0.5s while running). When detected, a Home Assistant automation starts the hot water circulation pump via the built-in "smart circulation" script, which auto-stops when the target temperature rise is reached or on timeout. A watchdog automation guarantees the pump always stops.
+**English**: The ESP32-C3 connects to the toothbrush over BLE, subscribes to the brush's private notify characteristic (`a6ed0302`), and reads the brush's own state frames. State code `10 01` means "running". That flips `binary_sensor.toothbrush_gatt_brushing`, and a Home Assistant automation starts the hot water circulation pump via the built-in "smart circulation" script, which auto-stops when the target temperature rise is reached or on timeout. A watchdog automation guarantees the pump always stops.
 
-### 为什么用 BLE 广播检测？/ Why BLE advertisement detection?
+### 为什么不是「听广播」？/ Why not just listen to advertisements?
 
-- 牙刷刷牙时会持续发送 BLE 广播，MAC 固定，检测极其可靠
-- 无需改造牙刷、无需root/拆机，纯"旁听"广播
-- The toothbrush broadcasts constantly while running with a fixed MAC — no need to modify the toothbrush at all. Pure passive listening.
+这是本项目最有价值的一条实测结论，踩过的坑值得记下来：
+
+**广播层面无法区分「真刷牙」和「底座唤醒」。** 用 PC 端 BLE 嗅探器连续抓了 90+ 条广播包，结论是：充电底座每 2 小时唤醒牙刷一次，唤醒时的广播 payload 和真刷牙时**逐字节完全相同**：
+
+```
+0x5525: 1ef6e872da90 0001      ← 刷牙 225 秒，90+ 条全是这个
+0x5525: 1ef6e872da90 0001      ← 底座唤醒 32 秒，也是这个
+```
+
+（`0x5525` = usmile 厂商 ID，中间 6 字节 = 设备标识对应 MAC，末尾 = 静态状态字）
+
+所以**只能靠"广播持续多久"来猜**（底座唤醒 30~36 秒 vs 真刷牙 69~309 秒，用 45 秒阈值卡）。这个方案能用，但本质是猜，边界模糊、容易被异常时长击穿。
+
+**连接态才有真相。** 牙刷的 GATT 服务里有个私有通知特征，会主动推状态帧：
+
+| 帧内容 | 长度 | 频率 | 含义 |
+|---|---|---|---|
+| `… 08 01 10 01 …` | 35 B | 每秒 2 条 | **正在刷牙** |
+| `… 10 02 …` | 33 B | 稀疏 | 刚停下 |
+| `… 10 05 …` | 33 B / 36 B | 稀疏 | 待机 / 深度待机 |
+| （静默，无推送） | — | — | 底座唤醒、没在刷 |
+
+**判据就是状态码 `10 01`**——牙刷自己上报的"我在转"，确定性信号，不是猜。
+
+⚠️ 注意帧长**不能**作为判据：待机快照帧也有 36 字节，和刷牙帧一样长。这个坑我实测踩过，一度误判。
+
+**English**: The advertisement payload is byte-for-byte identical between a real brushing session and the charging dock's 2-hourly wake-up (verified over 90+ captured packets). Advertisement-level detection can therefore only guess via ON-duration thresholds. The GATT connection exposes the brush's own state frames, where state code `10 01` is an authoritative "running" flag. Note that frame *length* is not a usable signal — an idle snapshot frame is also 36 bytes.
+
+### 双触发器设计 / Two-tier triggers
+
+GATT 是主判据（~1 秒内触发，底座唤醒骗不过它），广播时长做兜底（牙刷被手机 App 占用等连不上时仍能工作）：
+
+| 判据 | 触发条件 | 响应速度 | 角色 |
+|---|---|---|---|
+| GATT 状态帧 | 状态码 `10 01` 持续 5 秒 | ~1 秒 | **主判据** |
+| 广播时长 | `ble_presence` ON 满 45 秒 | 45 秒 | 兜底 |
+
+**English**: GATT state frames are the primary trigger (~1 s). The 45 s broadcast-duration trigger stays as a fallback for when the GATT connection cannot be established (brush busy with the phone app, out of range).
 
 ---
 
@@ -66,8 +103,8 @@ The LED stays off during normal operation — it only lights up red for a real f
 
 | 文件 / File | 说明 / Description |
 |---|---|
-| [`ble-proxy.yaml`](ble-proxy.yaml) | ESP32-C3 固件配置（ESPHome，纯配置无代码）：BLE 代理 + 牙刷检测 + 状态灯 |
-| [`automations.yaml`](automations.yaml) | Home Assistant 自动化：刷牙触发智能热水循环 + 泵看门狗 |
+| [`ble-proxy.yaml`](ble-proxy.yaml) | ESP32-C3 固件配置（ESPHome，纯配置无代码）：BLE 代理 + GATT 状态帧检测 + 广播兜底 + 状态灯 |
+| [`automations.yaml`](automations.yaml) | Home Assistant 自动化：刷牙触发智能热水循环（GATT 主 + 广播兜底）+ 泵看门狗 |
 | [`doc/hardware-notes.md`](doc/hardware-notes.md) | 线路板/接线与刷机踩坑记录 / Hardware notes & flashing pitfalls |
 
 ## 快速开始 / Quick Start
@@ -86,6 +123,31 @@ esphome run ble-proxy.yaml --device <device-ip>
 
 用手机 App（如 nRF Connect）或临时把日志级别调高扫描 BLE 广播。多数智能牙刷（Oclean/usmile/飞利浦）刷牙时 MAC 固定。
 Use an app like nRF Connect to sniff BLE advertisements while the toothbrush runs. Most smart toothbrushes use a fixed MAC.
+
+### 2.5 适配其他品牌 / Adapting to another brand
+
+本项目实测的是 **usmile 笑容加 Q30**，它的私有协议特征 UUID 是：
+
+| 用途 | UUID |
+|---|---|
+| 服务 / service | `a6ed0301-d344-460a-8075-b9e8ec90d71b` |
+| 通知特征 / notify characteristic | `a6ed0302-d344-460a-8075-b9e8ec90d71b` |
+
+**换品牌必须重新抓协议**，步骤：
+
+1. 用 PC 端 Python + `bleak` 连上牙刷，枚举 GATT 服务与特征
+2. 订阅所有 `notify` 特征，刷牙一次，把收到的帧存下来
+3. 对比「刷牙中」和「待机/底座唤醒」的帧，找出唯一变化的字段
+
+`ble-proxy.yaml` 里的 `Toothbrush GATT Frame` 实体（原始 hex）就是为这个准备的工具——先让固件跑起来，刷牙时在 HA 里看它推什么，比重新写 PC 脚本快。
+
+```python
+# PC 端快速枚举参考（pip install bleak）
+from bleak import BleakScanner, BleakClient
+# 扫描 → 连接 → for s in client.services: for c in s.characteristics: 打印 UUID 与属性
+```
+
+The UUIDs above are usmile-specific. For another brand, enumerate its GATT services with `bleak`, subscribe to every notify characteristic, and diff the frames between "brushing" and "idle". The firmware's `Toothbrush GATT Frame` entity exposes the raw hex so you can inspect frames from HA directly.
 
 ### 3. 接入 Home Assistant / Add to Home Assistant
 

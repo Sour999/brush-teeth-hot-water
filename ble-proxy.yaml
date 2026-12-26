@@ -4,7 +4,8 @@
 # Features:
 #   - WiFi + Home Assistant API (native ESPHome API)
 #   - BLE proxy for Home Assistant (HA's Bluetooth integration uses it)
-#   - Toothbrush detection via ble_presence (fixed BLE MAC)
+#   - Toothbrush detection via GATT state frames (primary, exact) +
+#     ble_presence broadcast duration (fallback)
 #   - Status LED: blue blinking while connecting / off when ready / solid red on error
 #   - Status LED state is reported to HA as two text sensors (no eyeballing needed)
 #
@@ -115,10 +116,91 @@ bluetooth_proxy:
   # the advertisement payload sniffer below both became rock solid.
   active: false
 
-# Toothbrush detection: ble_presence on a fixed MAC.
-# Most smart toothbrushes (Oclean / usmile / Philips) broadcast with a
-# fixed MAC while running. Find yours with nRF Connect or by scanning logs.
+# ── GATT state-frame detection (primary detector — exact, not a guess) ──
+#
+# Why this exists: broadcast-level detection cannot tell "real brushing" from
+# "charging dock woke the brush". Measured on a usmile Q30 with a PC BLE
+# sniffer: the dock wakes the brush every 2 h and the advertisement payload
+# is byte-for-byte identical to the one sent while brushing (90+ packets
+# captured, all the same). So advertisement content is useless as a signal,
+# and ON-duration thresholds are fragile by nature.
+#
+# What works: connect and read the brush's own state frames.
+# usmile private service a6ed0301-… exposes notify characteristic a6ed0302-…,
+# a protobuf-ish frame that the brush pushes by itself:
+#   08 01 10 01 …   (35 B, ~2 frames/s)  → BRUSHING
+#   10 02 …         (33 B)               → just stopped
+#   10 05 …         (33 B / 36 B)        → idle / deep standby
+# While the dock merely wakes it, the characteristic stays silent.
+# => connect, subscribe, and only trust state code 01 as "brushing".
+#
+# Timing: 20 s observe window. First frame arrives within ~0.5 s when
+# brushing, but the user may take 10-15 s between picking the brush up and
+# pressing the button, so a shorter window would misfire as "idle".
+# 30 s cooldown after disconnect covers the dock's 30-36 s wake burst so the
+# client does not connect/disconnect in a tight loop.
+#
+# ⚠️ While connected, esp32_ble_tracker pauses scanning (single radio), so
+# ble_presence goes silent. The 20 s window and 30 s cooldown keep the
+# scanning gap bounded, and a 5 min hard cap (see interval below) guarantees
+# the gateway can never stop scanning forever if a connection hangs.
+ble_client:
+  - mac_address: "AA:BB:CC:DD:EE:FF"
+    id: toothbrush_client
+    on_connect:
+      then:
+        # Connected inside the cooldown window = repeated connect during one
+        # dock wake burst; drop it immediately. Flag so on_disconnect does not
+        # extend the cooldown again (that would be a self-sustaining loop).
+        - if:
+            condition:
+              lambda: "return millis() < id(gatt_cooldown_until);"
+            then:
+              - lambda: |-
+                  id(gatt_state_sensor).publish_state("cooldown_skip");
+                  id(gatt_skip_disconnect) = true;
+                  ESP_LOGI("gatt", "cooldown active, skip connect");
+              - ble_client.disconnect: toothbrush_client
+            else:
+              - lambda: |-
+                  id(gatt_notify_seen) = false;
+                  id(gatt_connect_time) = millis();
+                  id(gatt_last_notify) = millis();
+                  id(gatt_phase) = 1;
+                  id(gatt_state_sensor).publish_state("observing");
+                  ESP_LOGI("gatt", "connected, 20s observe window");
+              - script.execute: gatt_judge
+    on_disconnect:
+      then:
+        - lambda: |-
+            // Only a real observe-window disconnect extends the cooldown.
+            if (id(gatt_skip_disconnect)) {
+              id(gatt_skip_disconnect) = false;
+              ESP_LOGD("gatt", "cooldown-skip disconnect, keep cooldown as-is");
+            } else {
+              // Dock wake burst lasts 30-36 s; 30 s cooldown + 20 s window
+              // covers it, so one wake cannot cause repeated reconnects.
+              id(gatt_cooldown_until) = millis() + 30000;
+              ESP_LOGI("gatt", "disconnected, 30s cooldown");
+            }
+            id(gatt_phase) = 0;
+            id(gatt_notify_seen) = false;   // template sensor re-evaluates in loop()
+            id(gatt_state_sensor).publish_state("idle");
+
+# Toothbrush detection.
 binary_sensor:
+  # Primary: GATT state frame carries the brush's own "running" flag.
+  # template binary sensors are evaluated every loop() (~16 ms), so no
+  # update_interval — the state simply follows gatt_notify_seen.
+  - platform: template
+    name: "Toothbrush GATT Brushing"
+    id: toothbrush_gatt_brushing
+    device_class: running
+    lambda: "return id(gatt_notify_seen);"
+  # Fallback: ble_presence on a fixed MAC. Still useful when the GATT
+  # connection cannot be established (brush busy with the phone app, etc.).
+  # Most smart toothbrushes (Oclean / usmile / Philips) broadcast with a
+  # fixed MAC while running. Find yours with nRF Connect or by scanning logs.
   - platform: ble_presence
     mac_address: "AA:BB:CC:DD:EE:FF"
     # English name keeps the entity_id clean (binary_sensor.toothbrush_running);
@@ -132,6 +214,62 @@ sensor:
     name: "WiFi Signal Strength"
     update_interval: 60s
     entity_category: diagnostic
+  # The state frame itself. notify: true makes the firmware write the CCCD
+  # (equivalent to bleak's start_notify). update_interval: never — purely
+  # notification-driven; polling this characteristic returns GATT error 14.
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: toothbrush_client
+    id: tb_status_frame
+    name: "Toothbrush Status Frame"
+    service_uuid: "a6ed0301-d344-460a-8075-b9e8ec90d71b"
+    characteristic_uuid: "a6ed0302-d344-460a-8075-b9e8ec90d71b"
+    notify: true
+    update_interval: never
+    entity_category: diagnostic
+    unit_of_measurement: "B"
+    icon: mdi:bluetooth-connect
+    filters:
+      - throttle: 5s
+    lambda: |-
+      // Publish the raw frame (hex, throttled to 3 s) so the protocol can be
+      // re-checked offline. Handy when adapting this to another brand.
+      {
+        static uint32_t last_hex = 0;
+        if (millis() - last_hex > 3000) {
+          last_hex = millis();
+          const char *hx = "0123456789abcdef";
+          std::string s = "L" + std::to_string((int) x.size()) + ":";
+          for (uint8_t b : x) {
+            char bf[3] = {hx[b >> 4], hx[b & 0x0F], 0};
+            s += bf;
+          }
+          id(gatt_frame_hex).publish_state(s);
+        }
+      }
+      // ── Detection: only state code 01 counts as brushing ──
+      // Frame length is NOT a usable signal: an idle snapshot frame is also
+      // 36 B (code 05). The only reliable marker is protobuf field 2 == 1:
+      //   08 01 10 01  brushing      (35 B)
+      //   10 02        just stopped  (33 B)
+      //   10 05        deep standby  (33 B or 36 B)
+      // Anything without the "10 01" sequence is ignored.
+      id(gatt_last_notify) = millis();
+      bool state_brushing = false;
+      for (size_t i = 0; i + 1 < x.size(); i++) {
+        if (x[i] == 0x10 && x[i + 1] == 0x01) { state_brushing = true; break; }
+      }
+      if (state_brushing) {
+        id(gatt_notify_seen) = true;
+        if (id(gatt_phase) != 2) {
+          id(gatt_phase) = 2;
+          id(gatt_state_sensor).publish_state("brushing");
+          ESP_LOGI("gatt", "state code 01 => BRUSHING (len=%d)", (int) x.size());
+        }
+      } else {
+        ESP_LOGD("gatt", "not brushing frame (len=%d)", (int) x.size());
+      }
+      return (float) x.size();
 
 # Optional web dashboard for debugging
 web_server:
@@ -157,6 +295,31 @@ globals:
     type: std::string
     restore_value: false
     initial_value: '"boot"'
+  # ── GATT detection state ──
+  - id: gatt_notify_seen
+    type: bool
+    restore_value: false
+    initial_value: "false"   # has a brushing state frame arrived this connection?
+  - id: gatt_connect_time
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"       # connection timestamp (observe window / hard cap)
+  - id: gatt_last_notify
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"       # last state-frame timestamp (brushing-end watchdog)
+  - id: gatt_phase
+    type: int
+    restore_value: false
+    initial_value: "0"       # 0=idle 1=observing 2=brushing
+  - id: gatt_cooldown_until
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"       # no reconnect before this timestamp
+  - id: gatt_skip_disconnect
+    type: bool
+    restore_value: false
+    initial_value: "false"   # this disconnect came from a cooldown skip
 
 light:
   - platform: esp32_rmt_led_strip
@@ -187,8 +350,44 @@ text_sensor:
     id: toothbrush_adv_payload
     icon: mdi:bluetooth
     entity_category: diagnostic
+  # GATT detection state, self-reported (diagnostics: no need to read logs)
+  - platform: template
+    name: "Toothbrush GATT State"
+    id: gatt_state_sensor
+    icon: mdi:bluetooth-connect
+    entity_category: diagnostic
+    update_interval: never
+    lambda: |-
+      switch (id(gatt_phase)) {
+        case 0: return std::string("idle");
+        case 1: return std::string("observing");
+        case 2: return std::string("brushing");
+        default: return std::string("unknown");
+      }
+  # Last state frame, raw hex (throttled 3 s) — re-check the protocol offline
+  - platform: template
+    name: "Toothbrush GATT Frame"
+    id: gatt_frame_hex
+    icon: mdi:code-braces
+    entity_category: diagnostic
+    update_interval: never
 
 script:
+  # Observe window: no brushing frame within 20 s => it was only a dock wake.
+  # 20 s (not 10 s) because the user may spend 10-15 s between picking the
+  # brush up and pressing the button; a shorter window would call that idle.
+  - id: gatt_judge
+    mode: restart
+    then:
+      - delay: 20s
+      - if:
+          condition:
+            lambda: "return id(gatt_phase) == 1 && !id(gatt_notify_seen);"
+          then:
+            - lambda: |-
+                id(gatt_state_sensor).publish_state("idle_no_notify");
+                ESP_LOGI("gatt", "20s no notify => IDLE (dock wake), disconnect");
+            - ble_client.disconnect: toothbrush_client
   # The one and only entry point: change state + render immediately
   - id: set_led_state
     mode: restart
@@ -240,6 +439,31 @@ script:
 # Blue blink is rendered by the state machine only: the interval never
 # touches the LED unless state == connecting. No `while true` loop needed.
 interval:
+  # ── GATT guard rails (checked every 5 s) ──
+  # 1) Brushing-end watchdog: while brushing, frames arrive every ~0.5 s. After
+  #    the user stops, the brush sends 1-2 closing frames (02 / 05) and then
+  #    goes silent. 20 s of silence = brushing finished → disconnect.
+  # 2) Hard cap: a connection pauses scanning (single radio). If it ever hangs,
+  #    the gateway would stop scanning forever and both detectors go blind.
+  #    Force-close after 5 min so the scanning gap is always bounded.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: "return id(gatt_phase) == 2 && (millis() - id(gatt_last_notify) > 20000);"
+          then:
+            - lambda: |-
+                id(gatt_state_sensor).publish_state("brushing_end");
+                ESP_LOGI("gatt", "20s no notify => brushing end, disconnect");
+            - ble_client.disconnect: toothbrush_client
+      - if:
+          condition:
+            lambda: "return (id(gatt_phase) == 1 || id(gatt_phase) == 2) && (millis() - id(gatt_connect_time) > 300000);"
+          then:
+            - lambda: |-
+                id(gatt_state_sensor).publish_state("max_hold_force_close");
+                ESP_LOGW("gatt", "connection held >5min, force disconnect");
+            - ble_client.disconnect: toothbrush_client
   - interval: 500ms
     then:
       - if:
