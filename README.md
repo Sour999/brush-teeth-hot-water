@@ -106,6 +106,7 @@ The LED stays off during normal operation — it only lights up red for a real f
 | [`ble-proxy.yaml`](ble-proxy.yaml) | ESP32-C3 固件配置（ESPHome，纯配置无代码）：BLE 代理 + GATT 状态帧检测 + 广播兜底 + 状态灯 |
 | [`automations.yaml`](automations.yaml) | Home Assistant 自动化：刷牙触发智能热水循环（GATT 主 + 广播兜底）+ 泵看门狗 |
 | [`doc/hardware-notes.md`](doc/hardware-notes.md) | 线路板/接线与刷机踩坑记录 / Hardware notes & flashing pitfalls |
+| [`doc/protocol-notes.md`](doc/protocol-notes.md) | 牙刷 BLE 协议破解全程：实测数据、状态帧结构、换品牌抓协议三步法 / Full BLE protocol reverse-engineering: measured data, state frames, and the 3-step procedure for adapting to another brand |
 
 ## 快速开始 / Quick Start
 
