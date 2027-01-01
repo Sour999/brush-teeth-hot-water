@@ -1,8 +1,8 @@
 # Home Assistant automations: toothbrush → hot water circulation pump
 #
 # ⚠️ Replace these entity IDs with your own before use:
-#   binary_sensor.toothbrush_gatt_brushing — GATT state-frame sensor (primary, from ble-proxy.yaml)
-#   binary_sensor.toothbrush_running       — BLE presence sensor (fallback, from ble-proxy.yaml)
+#   binary_sensor.toothbrush_gatt_brushing — GATT state-frame sensor (the ONLY trigger, from ble-proxy.yaml)
+#   binary_sensor.toothbrush_running       — BLE presence sensor (diagnostics only, NOT a trigger)
 #   switch.hot_water_pump                  — your pump's switch entity
 #   sensor.pump_working_status             — (optional, watchdog only) pump's real "running" status sensor
 #
@@ -19,18 +19,22 @@
 
 # --- Main automation: brushing → hot water ---
 #
-# Two triggers, in priority order:
-#   PRIMARY  — GATT state frame. The gateway connects to the brush and reads
-#              the brush's own state frames; state code 01 means "brushing".
-#              Deterministic, fires within ~1 s, and a dock wake cannot fake it
-#              (the characteristic stays silent during a mere wake).
-#   FALLBACK — ble_presence duration. Used when the GATT connection cannot be
-#              established (brush held by the phone app, out of range, ...).
-#              A dock wake lasts 30-36 s, real brushing 69-309 s, so 45 s
-#              still filters wakes out.
+# ONE trigger only: the GATT state frame. The gateway connects to the brush
+# and reads the brush's own state frames; state code 01 means "brushing".
+# Deterministic, fires within ~1 s, and a dock wake cannot fake it (the
+# characteristic stays silent during a mere wake).
+#
+# ⚠️ A 45 s ble_presence fallback trigger was REMOVED on 2027-01-01 after
+# real-world data: the GATT connect → observe → disconnect → 30 s cooldown
+# cycle stretches the dock-wake advertising window from ~36 s to ~67 s, so
+# a stretch of continuous presence ON exceeded 45 s and caused 3 false
+# pump starts in one day. Meanwhile the GATT trigger was perfect: 6 dock
+# wakes all correctly silent, 2 real brushings both correctly fired.
+# Lesson: don't mix the two heuristics — the fallback gets poisoned by the
+# primary's own connection behavior. Keep ble_presence for diagnostics only.
 - id: toothbrush_hot_water
   alias: "Toothbrush Start - Hot Water Circulation"
-  description: "Brush really brushing (GATT state frame, fallback: 45s of presence) → start hot water circulation (auto-stops on target temp rise or timeout)"
+  description: "Brush really brushing (GATT state frame) → start hot water circulation (auto-stops on target temp rise or timeout)"
   mode: single
   max_exceeded: silent
   triggers:
@@ -41,13 +45,6 @@
       # 5 s confirmation: a real brushing session keeps sending state frames,
       # so 5 s is always satisfied; a single stray frame would not be.
       for: "00:00:05"
-    - trigger: state
-      entity_id: binary_sensor.toothbrush_running
-      from: "off"
-      to: "on"
-      # Fallback only. See the comment above: 45 s separates dock wakes from
-      # real brushing sessions. Adjust to taste — see doc/ for the reasoning.
-      for: "00:00:45"
   conditions:
     # Don't restart if the pump is already running (watchdog/smart script owns it)
     - condition: state

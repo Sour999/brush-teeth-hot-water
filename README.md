@@ -54,16 +54,18 @@ Home Assistant 自动化触发 → script.hwc_smart_start
 
 **English**: The advertisement payload is byte-for-byte identical between a real brushing session and the charging dock's 2-hourly wake-up (verified over 90+ captured packets). Advertisement-level detection can therefore only guess via ON-duration thresholds. The GATT connection exposes the brush's own state frames, where state code `10 01` is an authoritative "running" flag. Note that frame *length* is not a usable signal — an idle snapshot frame is also 36 bytes.
 
-### 双触发器设计 / Two-tier triggers
+### 为什么只有 GATT 一个触发器？/ Why GATT is the ONLY trigger
 
-GATT 是主判据（~1 秒内触发，底座唤醒骗不过它），广播时长做兜底（牙刷被手机 App 占用等连不上时仍能工作）：
+初版设计是「GATT 主 + 广播时长兜底」，但 2027-01-01 实战数据让兜底被移除：
 
-| 判据 | 触发条件 | 响应速度 | 角色 |
+| 判据 | 触发条件 | 响应速度 | 2027-01-01 实测 |
 |---|---|---|---|
-| GATT 状态帧 | 状态码 `10 01` 持续 5 秒 | ~1 秒 | **主判据** |
-| 广播时长 | `ble_presence` ON 满 45 秒 | 45 秒 | 兜底 |
+| GATT 状态帧 | 状态码 `10 01` 持续 5 秒 | ~1 秒 | 6 次底座唤醒全静默 ✅ 2 次真刷牙全触发 ✅ |
+| ~~广播时长~~ | ~~`ble_presence` ON 满 45 秒~~ | ~~45 秒~~ | ❌ 已移除：当天 3 次误触发全来自它 |
 
-**English**: GATT state frames are the primary trigger (~1 s). The 45 s broadcast-duration trigger stays as a fallback for when the GATT connection cannot be established (brush busy with the phone app, out of range).
+兜底失效的原因很反直觉：GATT 的「连接 → 观察 20s → 断开 → 30s 冷却」循环会让牙刷暂停广播，等断开恢复广播时，底座唤醒窗口被拉长到 ~67 秒，其中一段连续 ON 恰好超过 45 秒阈值——**兜底被主判据自己的连接行为击穿了**。教训：两套启发式混用时，兜底可能被主判据的副作用污染。`ble_presence` 实体保留作诊断，不再参与触发。
+
+**English**: The original design had a 45 s ble_presence fallback trigger. Real-world data on 2027-01-01 killed it: the GATT connect → observe → disconnect → cooldown cycle pauses advertising and stretches the dock-wake window to ~67 s, so a stretch of continuous presence ON exceeded 45 s and caused 3 false pump starts — while the GATT trigger itself was 8-for-8 (6 wakes silent, 2 brushings fired). Lesson: don't stack two heuristics where the primary's side effects poison the fallback. `ble_presence` is kept for diagnostics only.
 
 ---
 
@@ -103,8 +105,8 @@ The LED stays off during normal operation — it only lights up red for a real f
 
 | 文件 / File | 说明 / Description |
 |---|---|
-| [`ble-proxy.yaml`](ble-proxy.yaml) | ESP32-C3 固件配置（ESPHome，纯配置无代码）：BLE 代理 + GATT 状态帧检测 + 广播兜底 + 状态灯 |
-| [`automations.yaml`](automations.yaml) | Home Assistant 自动化：刷牙触发智能热水循环（GATT 主 + 广播兜底）+ 泵看门狗 |
+| [`ble-proxy.yaml`](ble-proxy.yaml) | ESP32-C3 固件配置（ESPHome，纯配置无代码）：BLE 代理 + GATT 状态帧检测 + 状态灯 |
+| [`automations.yaml`](automations.yaml) | Home Assistant 自动化：刷牙触发智能热水循环（GATT 唯一触发器）+ 泵看门狗 |
 | [`doc/hardware-notes.md`](doc/hardware-notes.md) | 线路板/接线与刷机踩坑记录 / Hardware notes & flashing pitfalls |
 | [`doc/protocol-notes.md`](doc/protocol-notes.md) | 牙刷 BLE 协议破解全程：实测数据、状态帧结构、换品牌抓协议三步法 / Full BLE protocol reverse-engineering: measured data, state frames, and the 3-step procedure for adapting to another brand |
 
